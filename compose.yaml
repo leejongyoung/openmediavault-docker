@@ -1,0 +1,17 @@
+services:
+  openmediavault:
+    image: ghcr.io/leejongyoung/openmediavault-docker:latest
+    container_name: omv
+    privileged: true          # systemd 기동에 필요
+    cgroup: host
+    tmpfs:
+      - /run
+      - /run/lock
+    volumes:
+      - /sys/fs/cgroup:/sys/fs/cgroup:rw
+      - omv-state:/var/lib/omv-docker
+    ports:
+      - "8080:80"
+    restart: unless-stopped
+volumes:
+  omv-state:

@@ -1,0 +1,13 @@
+[Unit]
+Description=OpenMediaVault container first-boot setup
+After=openmediavault-engined.service network-online.target
+Wants=openmediavault-engined.service
+ConditionPathExists=!/var/lib/omv-docker/initialized
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/omv-docker-firstboot
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

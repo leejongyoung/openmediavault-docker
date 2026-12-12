@@ -1,0 +1,123 @@
+name: build
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"   # 매주 월요일 03:17 UTC에 새 OMV 버전이 있는지 확인
+  workflow_dispatch:   # 수동 실행은 항상 빌드한다
+  push:
+    branches: [main]
+    paths: [Dockerfile, rootfs/**, .github/workflows/build.yml]
+
+env:
+  GHCR_IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      build: ${{ steps.v.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: v
+        run: |
+          version="$(scripts/latest-omv-version.sh synchrony amd64)"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          build=true
+          # 예약 실행은 같은 버전 태그가 이미 있으면 건너뛴다. push·수동 실행은 항상 빌드한다.
+          if [ "${{ github.event_name }}" = "schedule" ] \
+             && docker buildx imagetools inspect "${GHCR_IMAGE}:${version}" >/dev/null 2>&1; then
+            build=false
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "최신 OMV: $version, 빌드 필요: $build"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: OMV_VERSION=${{ needs.check.outputs.version }}
+          outputs: type=image,name=${{ env.GHCR_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ strategy.job-index }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+      DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Docker Hub 로그인 (시크릿이 있을 때만)
+        if: env.DH_USER != '' && env.DH_TOKEN != ''
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: 멀티 아키텍처 매니페스트 게시
+        working-directory: /tmp/digests
+        run: |
+          version="${{ needs.check.outputs.version }}"
+          major="${version%%.*}"
+          tags="-t ${GHCR_IMAGE}:${version} -t ${GHCR_IMAGE}:${major} -t ${GHCR_IMAGE}:latest"
+          if [ -n "$DH_USER" ] && [ -n "$DH_TOKEN" ]; then
+            hub="${DH_USER}/openmediavault"
+            tags="$tags -t ${hub}:${version} -t ${hub}:${major} -t ${hub}:latest"
+          fi
+          docker buildx imagetools create $tags \
+            $(printf "${GHCR_IMAGE}@sha256:%s " *)
+      - run: docker buildx imagetools inspect "${GHCR_IMAGE}:${{ needs.check.outputs.version }}"
